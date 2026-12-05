@@ -115,8 +115,8 @@ func TestClientSDKLifecycle(t *testing.T) {
 	if err != nil || q.Plan != "pro" || q.MaxDocs != 100 || q.MaxBytes != 1073741824 {
 		t.Fatalf("SetTenantQuota: %+v, err=%v", q, err)
 	}
-	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.2.0" {
-		t.Fatalf("expected User-Agent massengine-go/1.2.0, got %q", gotUA)
+	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.2.1" {
+		t.Fatalf("expected User-Agent massengine-go/1.2.1, got %q", gotUA)
 	}
 
 	tKey, err := admin.CreateTenantKey(ctx, "acme", "")
@@ -1001,5 +1001,104 @@ func TestAdminLifecycleAndCustomHTTPClient(t *testing.T) {
 	deleted, err := cli.DeleteTenant(ctx, "acme")
 	if err != nil || deleted != 5 {
 		t.Fatalf("DeleteTenant: %d err=%v", deleted, err)
+	}
+}
+
+func TestAPIParityV121(t *testing.T) {
+	defaultCli := New(Options{APIKey: "mk_test"})
+	if !strings.Contains(defaultCli.String(), "http://localhost:8080") {
+		t.Fatalf("expected default BaseURL http://localhost:8080, got %q", defaultCli.String())
+	}
+
+	var gotImportQuery string
+	var gotImportDocs []Doc
+	var gotDBConfig DatabaseConfig
+	var gotSearchEffort int
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/databases", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotDBConfig)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"database": DatabaseInfo{
+				Tenant:         "default",
+				Database:       gotDBConfig.Database,
+				DataType:       gotDBConfig.DataType,
+				TTLDays:        gotDBConfig.TTLDays,
+				TimeBucketDays: gotDBConfig.TimeBucketDays,
+				AppendOnly:     gotDBConfig.AppendOnly,
+				IntIDs:         true,
+			},
+		})
+	})
+	mux.HandleFunc("POST /v1/import", func(w http.ResponseWriter, r *http.Request) {
+		gotImportQuery = r.URL.RawQuery
+		dec := json.NewDecoder(r.Body)
+		for {
+			var d Doc
+			if err := dec.Decode(&d); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			gotImportDocs = append(gotImportDocs, d)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]int{"imported": len(gotImportDocs)})
+	})
+	mux.HandleFunc("POST /v1/search", func(w http.ResponseWriter, r *http.Request) {
+		var sr SearchRequest
+		_ = json.NewDecoder(r.Body).Decode(&sr)
+		gotSearchEffort = sr.Effort
+		_ = json.NewEncoder(w).Encode(SearchResponse{Hits: []Hit{{ID: "1", DocID: 42, Score: 0.99}}})
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	cli := New(Options{BaseURL: ts.URL, APIKey: "mk_test"})
+	ctx := context.Background()
+
+	dbInfo, err := cli.CreateDatabase(ctx, "", DatabaseConfig{
+		Database:       "events",
+		DataType:       "int8",
+		TTLDays:        30,
+		TimeBucketDays: 1,
+		AppendOnly:     true,
+	})
+	if err != nil {
+		t.Fatalf("CreateDatabase: %v", err)
+	}
+	if !dbInfo.IntIDs || dbInfo.TTLDays != 30 || dbInfo.TimeBucketDays != 1 || !dbInfo.AppendOnly {
+		t.Fatalf("unexpected DatabaseInfo: %+v", dbInfo)
+	}
+
+	docID := uint64(42)
+	imported, err := cli.ImportTenantWithOptions(ctx, "", []Doc{
+		{DocID: &docID, Vector: []float32{1, 0}, NoTTL: true},
+		{ID: "pinned-str", Vector: []float32{0, 1}, NoTTL: true},
+	}, ImportOptions{Database: "events", BatchSize: 500})
+	if err != nil || imported != 2 {
+		t.Fatalf("ImportTenantWithOptions: imported=%d err=%v", imported, err)
+	}
+	if !strings.Contains(gotImportQuery, "database=events") || !strings.Contains(gotImportQuery, "batch_size=500") {
+		t.Fatalf("unexpected import query: %q", gotImportQuery)
+	}
+	if len(gotImportDocs) != 2 || gotImportDocs[0].DocID == nil || *gotImportDocs[0].DocID != 42 || !gotImportDocs[0].NoTTL {
+		t.Fatalf("unexpected imported docs: %+v", gotImportDocs)
+	}
+
+	if _, err := cli.ImportTenantWithOptions(ctx, "", []Doc{{ID: "x", Vector: []float32{1, 0}}}, ImportOptions{BatchSize: 5000}); err == nil {
+		t.Fatal("expected error for invalid BatchSize=5000")
+	}
+
+	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 5, Effort: 50}); err != nil {
+		t.Fatalf("Search Effort=50 failed: %v", err)
+	}
+	if gotSearchEffort != 50 {
+		t.Fatalf("expected effort=50, got %d", gotSearchEffort)
+	}
+	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 5, Effort: 101}); err == nil {
+		t.Fatal("expected validation error for Effort=101")
 	}
 }

@@ -20,10 +20,10 @@ import (
 
 const (
 	// Version is the semantic version of this SDK release.
-	Version = "1.2.0"
+	Version = "1.2.1"
 
 	defaultUserAgent        = "massengine-go/" + Version
-	defaultBaseURL          = "http://localhost:8081"
+	defaultBaseURL          = "http://localhost:8080"
 	defaultTimeout          = 30 * time.Second
 	defaultMaxResponseBytes = 64 << 20 // 64 MiB
 	maxErrorResponseBytes   = 64 << 10 // 64 KiB
@@ -252,15 +252,17 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("massengine api (status %d): %s", e.StatusCode, e.Message)
 }
 
-// Doc represents a document submitted via Ingest or ImportTenant.
+// Doc represents a document submitted via Ingest, IngestDatabase, or ImportTenant.
 type Doc struct {
-	ID            string          `json:"id"`
+	ID            string          `json:"id,omitempty"`
+	DocID         *uint64         `json:"doc_id,omitempty"`
 	Database      string          `json:"database,omitempty"`
 	Vector        []float32       `json:"vector"`
 	SparseIndices []uint32        `json:"sparse_indices,omitempty"`
 	SparseValues  []float32       `json:"sparse_values,omitempty"`
 	Date          uint16          `json:"date,omitempty"`
 	Category      uint16          `json:"category,omitempty"`
+	NoTTL         bool            `json:"no_ttl,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
@@ -286,6 +288,7 @@ type SearchRequest struct {
 	K              int            `json:"k"`
 	Offset         int            `json:"offset,omitempty"`
 	MinScore       *float32       `json:"min_score,omitempty"`
+	Effort         int            `json:"effort,omitempty"`
 	RerankPool     int            `json:"rerank_pool,omitempty"`
 	NProbe         int            `json:"nprobe,omitempty"`
 	SkipMeta       bool           `json:"skip_meta,omitempty"`
@@ -320,12 +323,14 @@ type BatchSearchResponse struct {
 // DocResponse is returned by GetDoc, PatchDoc, and BatchGetDocs.
 type DocResponse struct {
 	ID            string          `json:"id"`
+	DocID         uint64          `json:"doc_id,omitempty"`
 	Tenant        string          `json:"tenant,omitempty"`
 	Database      string          `json:"database,omitempty"`
 	SparseIndices []uint32        `json:"sparse_indices,omitempty"`
 	SparseValues  []float32       `json:"sparse_values,omitempty"`
 	Date          uint16          `json:"date,omitempty"`
 	Category      uint16          `json:"category,omitempty"`
+	NoTTL         bool            `json:"no_ttl,omitempty"`
 	Found         bool            `json:"found"`
 	Degraded      bool            `json:"degraded,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
@@ -344,11 +349,21 @@ type PatchRequest struct {
 // DatabaseConfig specifies configuration options when creating or updating a
 // named database within a tenant.
 type DatabaseConfig struct {
-	Database  string `json:"database"`
-	NumShards int    `json:"num_shards,omitempty"`
-	RF        int    `json:"rf,omitempty"`
-	Mode      string `json:"mode,omitempty"`
-	DataType  string `json:"data_type,omitempty"`
+	Database       string `json:"database"`
+	NumShards      int    `json:"num_shards,omitempty"`
+	RF             int    `json:"rf,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	DataType       string `json:"data_type,omitempty"`
+	TTLDays        int    `json:"ttl_days,omitempty"`
+	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
+	AppendOnly     bool   `json:"append_only,omitempty"`
+}
+
+// ImportOptions configures database scoping and server-side ingest batching for
+// ImportTenantWithOptions.
+type ImportOptions struct {
+	Database  string
+	BatchSize int
 }
 
 // DatabaseInfo describes a database's routing configuration and storage volume.
@@ -362,6 +377,10 @@ type DatabaseInfo struct {
 	NumShards      int    `json:"num_shards,omitempty"`
 	RF             int    `json:"rf,omitempty"`
 	DataType       string `json:"data_type,omitempty"`
+	IntIDs         bool   `json:"int_ids,omitempty"`
+	TTLDays        int    `json:"ttl_days,omitempty"`
+	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
+	AppendOnly     bool   `json:"append_only,omitempty"`
 	ExplicitShards bool   `json:"explicit_shards,omitempty"`
 	DocCount       uint64 `json:"doc_count"`
 	ByteCount      uint64 `json:"byte_count,omitempty"`
@@ -369,16 +388,20 @@ type DatabaseInfo struct {
 
 // TenantSummary describes a tenant's document and storage volume.
 type TenantSummary struct {
-	Tenant      string `json:"tenant"`
-	Database    string `json:"database,omitempty"`
-	Partition   string `json:"partition,omitempty"`
-	Mode        string `json:"mode,omitempty"`
-	PinnedShard int    `json:"pinned_shard,omitempty"`
-	NumShards   int    `json:"num_shards,omitempty"`
-	RF          int    `json:"rf,omitempty"`
-	DataType    string `json:"data_type,omitempty"`
-	DocCount    uint64 `json:"doc_count"`
-	ByteCount   uint64 `json:"byte_count,omitempty"`
+	Tenant         string `json:"tenant"`
+	Database       string `json:"database,omitempty"`
+	Partition      string `json:"partition,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	PinnedShard    int    `json:"pinned_shard,omitempty"`
+	NumShards      int    `json:"num_shards,omitempty"`
+	RF             int    `json:"rf,omitempty"`
+	DataType       string `json:"data_type,omitempty"`
+	IntIDs         bool   `json:"int_ids,omitempty"`
+	TTLDays        int    `json:"ttl_days,omitempty"`
+	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
+	AppendOnly     bool   `json:"append_only,omitempty"`
+	DocCount       uint64 `json:"doc_count"`
+	ByteCount      uint64 `json:"byte_count,omitempty"`
 }
 
 // TenantQuota defines a tenant's plan tier, document and byte capacity limits,
@@ -464,9 +487,20 @@ func validateSparseVector(indices []uint32, values []float32) error {
 	return validateFiniteFloats(values, "sparse_values")
 }
 
+func validateDocForIngest(d Doc) error {
+	if d.ID == "" {
+		if d.DocID == nil {
+			return errors.New("massengine: document requires id or doc_id")
+		}
+	} else if err := validateDocID(d.ID); err != nil {
+		return err
+	}
+	return nil
+}
+
 func validateDocs(docs []Doc) error {
 	for i := range docs {
-		if err := validateDocID(docs[i].ID); err != nil {
+		if err := validateDocForIngest(docs[i]); err != nil {
 			return fmt.Errorf("doc %d: %w", i, err)
 		}
 		if docs[i].Database != "" {
@@ -552,6 +586,9 @@ func validateSearchRequest(req SearchRequest) error {
 		if math.IsNaN(ms) || math.IsInf(ms, 0) {
 			return errors.New("massengine: min_score must be a finite number")
 		}
+	}
+	if req.Effort != 0 && (req.Effort < 1 || req.Effort > 100) {
+		return errors.New("massengine: effort must be between 1 and 100")
 	}
 	if req.Tenant != "" {
 		if _, err := escapeTenant(req.Tenant); err != nil {
@@ -675,12 +712,21 @@ func (c *Client) PatchDoc(ctx context.Context, tenant, id string, req PatchReque
 // ImportTenant streams a slice of documents as NDJSON into tenant (or the bound
 // mk_... key's tenant when tenant is empty), optionally scoped to database.
 func (c *Client) ImportTenant(ctx context.Context, tenant string, docs []Doc, database ...string) (int, error) {
-	if c.initErr != nil {
-		return 0, c.initErr
-	}
 	db, err := resolveOptionalDatabase(database)
 	if err != nil {
 		return 0, err
+	}
+	return c.ImportTenantWithOptions(ctx, tenant, docs, ImportOptions{Database: db})
+}
+
+// ImportTenantWithOptions streams a slice of documents as NDJSON into tenant (or
+// the bound mk_... key's tenant when tenant is empty) with database and batch size options.
+func (c *Client) ImportTenantWithOptions(ctx context.Context, tenant string, docs []Doc, opts ImportOptions) (int, error) {
+	if c.initErr != nil {
+		return 0, c.initErr
+	}
+	if opts.BatchSize != 0 && (opts.BatchSize < 1 || opts.BatchSize > 4096) {
+		return 0, errors.New("massengine: batch_size must be between 1 and 4096")
 	}
 	basePath := "/v1/import"
 	if tenant != "" {
@@ -690,9 +736,16 @@ func (c *Client) ImportTenant(ctx context.Context, tenant string, docs []Doc, da
 		}
 		basePath = fmt.Sprintf("/v1/tenants/%s/import", escTenant)
 	}
-	path, err := appendDatabaseQuery(basePath, db)
+	path, err := appendDatabaseQuery(basePath, opts.Database)
 	if err != nil {
 		return 0, err
+	}
+	if opts.BatchSize > 0 {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path = fmt.Sprintf("%s%sbatch_size=%d", path, sep, opts.BatchSize)
 	}
 	if err := validateDocs(docs); err != nil {
 		return 0, err
