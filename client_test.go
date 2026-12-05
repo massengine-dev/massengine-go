@@ -115,8 +115,8 @@ func TestClientSDKLifecycle(t *testing.T) {
 	if err != nil || q.Plan != "pro" || q.MaxDocs != 100 || q.MaxBytes != 1073741824 {
 		t.Fatalf("SetTenantQuota: %+v, err=%v", q, err)
 	}
-	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.2.1" {
-		t.Fatalf("expected User-Agent massengine-go/1.2.1, got %q", gotUA)
+	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.2.2" {
+		t.Fatalf("expected User-Agent massengine-go/1.2.2, got %q", gotUA)
 	}
 
 	tKey, err := admin.CreateTenantKey(ctx, "acme", "")
@@ -1052,6 +1052,9 @@ func TestAPIParityV121(t *testing.T) {
 		gotSearchEffort = sr.Effort
 		_ = json.NewEncoder(w).Encode(SearchResponse{Hits: []Hit{{ID: "1", DocID: 42, Score: 0.99}}})
 	})
+	mux.HandleFunc("POST /v1/search/batch", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(BatchSearchResponse{Results: []SearchResponse{{Hits: []Hit{{ID: "1", DocID: 42, Score: 0.99}}}}})
+	})
 
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
@@ -1100,5 +1103,55 @@ func TestAPIParityV121(t *testing.T) {
 	}
 	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 5, Effort: 101}); err == nil {
 		t.Fatal("expected validation error for Effort=101")
+	}
+
+	// Security & parity audit v1.2.2 checks
+	for _, badBase := range []string{
+		"http://localhost:8080?",
+		"http://localhost:8080#",
+		"http://localhost:8080\\foo",
+		"http://:8080",
+		"http://localhost:8080/v1/../admin",
+	} {
+		if _, err := NewClient(Options{BaseURL: badBase}); err == nil {
+			t.Fatalf("expected validateBaseURL to reject %q", badBase)
+		}
+	}
+	if _, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{Database: "d", TTLDays: 70000}); err == nil {
+		t.Fatal("expected TTLDays > 65535 error")
+	}
+	if _, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{Database: "d", TimeBucketDays: 3651}); err == nil {
+		t.Fatal("expected TimeBucketDays > 3650 error")
+	}
+	if _, err := cli.Ingest(ctx, "acme", []Doc{}); err == nil {
+		t.Fatal("expected empty docs error")
+	}
+	if _, err := cli.Ingest(ctx, "acme", []Doc{{ID: "x"}}); err == nil {
+		t.Fatal("expected empty vector error")
+	}
+	tooLargeID := uint64(1 << 44)
+	if _, err := cli.Ingest(ctx, "acme", []Doc{{DocID: &tooLargeID, Vector: []float32{1, 0}}}); err == nil {
+		t.Fatal("expected DocID > MaxDocID error")
+	}
+	if _, err := cli.Ingest(ctx, "acme", []Doc{{ID: "x", Vector: []float32{1e20, 0}}}); err == nil {
+		t.Fatal("expected out-of-range coordinate error")
+	}
+	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 0}); err == nil {
+		t.Fatal("expected K=0 validation error")
+	}
+	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 1001}); err == nil {
+		t.Fatal("expected K=1001 validation error")
+	}
+	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 5, Offset: 10001}); err == nil {
+		t.Fatal("expected Offset=10001 validation error")
+	}
+	if _, err := cli.CreateTenantKey(ctx, "acme", " mk_bad"); err == nil {
+		t.Fatal("expected leading-space custom key error")
+	}
+	if err := cli.RevokeTenantKey(ctx, "acme", ""); err == nil {
+		t.Fatal("expected empty revoke key error")
+	}
+	if _, err := cli.BatchSearchTenant(ctx, "acme", "events", []SearchRequest{{Vector: []float32{1, 0}, K: 5}}); err != nil {
+		t.Fatalf("BatchSearchTenant: %v", err)
 	}
 }
