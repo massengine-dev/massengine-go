@@ -5,7 +5,7 @@ Official zero-dependency Go client for [MassEngine](https://massengine.com) — 
 ## Installation
 
 ```bash
-go get github.com/massengine-dev/massengine-go@v1.2.0
+go get github.com/massengine-dev/massengine-go@latest
 ```
 
 ## Quickstart
@@ -24,8 +24,8 @@ import (
 func main() {
 	ctx := context.Background()
 	cli := massengine.New(massengine.Options{
-		BaseURL: "https://massengine.com",
-		APIKey:  "mk_your_tenant_api_key",
+		BaseURL: "http://localhost:8080",
+		APIKey:  "mk_your_tenant_or_meadm_admin_key",
 	})
 
 	// 1. Ingest dense vectors + structured metadata
@@ -38,7 +38,7 @@ func main() {
 		},
 	})
 
-	// 2. Dense vector search with rich metadata pre-filters
+	// 2. Dense vector search with rich metadata pre-filters ($eq/$ne/$in/$nin/$gt/$gte/$lt/$lte/$contains + $and/$or/$nor)
 	res, _ := cli.Search(ctx, massengine.SearchRequest{
 		Tenant: "acme-prod",
 		Vector: []float32{0.12, -0.44, 0.88, 0.05},
@@ -47,6 +47,9 @@ func main() {
 			"department": map[string]any{"$in": []string{"security", "legal"}},
 			"clearance":  map[string]any{"$gte": 2},
 			"tags":       map[string]any{"$contains": "soc2"},
+			"$nor": []map[string]any{
+				{"status": "archived"},
+			},
 		},
 	})
 	fmt.Printf("Hits: %+v\n", res.Hits)
@@ -70,8 +73,11 @@ Create isolated databases within a tenant and scope reads/writes to a specific d
 
 ```go
 _, _ = cli.CreateDatabase(ctx, "", massengine.DatabaseConfig{
-	Database: "analytics",
-	DataType: "int8",
+	Database:       "analytics",
+	DataType:       "int8",
+	TTLDays:        30,
+	TimeBucketDays: 1,
+	AppendOnly:     true,
 })
 
 _, _ = cli.IngestDatabase(ctx, "", "analytics", []massengine.Doc{
