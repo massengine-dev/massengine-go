@@ -20,7 +20,7 @@ import (
 
 const (
 	// Version is the semantic version of this SDK release.
-	Version = "1.2.1"
+	Version = "1.2.2"
 
 	defaultUserAgent        = "massengine-go/" + Version
 	defaultBaseURL          = "http://localhost:8080"
@@ -29,6 +29,10 @@ const (
 	maxErrorResponseBytes   = 64 << 10 // 64 KiB
 	keepAliveDrainBytes     = 4096
 	maxSparseTerms          = 65536
+	maxDocID                = uint64((1 << 43) - 2)
+	maxCoordAbs             = 1e15
+	maxBatchSearchSize      = 4096
+	maxBatchGetSize         = 1000
 )
 
 // Options configures a MassEngine HTTP Client.
@@ -142,13 +146,18 @@ func validateBaseURL(raw string) (string, error) {
 	}
 	trimmed = strings.TrimRight(trimmed, "/")
 	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f || trimmed[i] == '?' || trimmed[i] == '#' || trimmed[i] == '\\' {
 			return "", errors.New("massengine: invalid base URL")
 		}
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("massengine: base URL must use http or https scheme with a valid host")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return "", errors.New("massengine: base URL must not contain dot path segments")
+		}
 	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
@@ -470,8 +479,8 @@ type ReadyStatus struct {
 func validateFiniteFloats(vals []float32, label string) error {
 	for _, v := range vals {
 		f := float64(v)
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return fmt.Errorf("massengine: %s must contain finite numbers", label)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > maxCoordAbs {
+			return fmt.Errorf("massengine: %s must contain finite numbers within bounds", label)
 		}
 	}
 	return nil
@@ -495,13 +504,22 @@ func validateDocForIngest(d Doc) error {
 	} else if err := validateDocID(d.ID); err != nil {
 		return err
 	}
+	if d.DocID != nil && *d.DocID > maxDocID {
+		return fmt.Errorf("massengine: doc_id must be <= %d", maxDocID)
+	}
 	return nil
 }
 
 func validateDocs(docs []Doc) error {
+	if len(docs) == 0 {
+		return errors.New("massengine: docs must be non-empty")
+	}
 	for i := range docs {
 		if err := validateDocForIngest(docs[i]); err != nil {
 			return fmt.Errorf("doc %d: %w", i, err)
+		}
+		if len(docs[i].Vector) == 0 {
+			return fmt.Errorf("doc %d: vector must be non-empty", i)
 		}
 		if docs[i].Database != "" {
 			if _, err := escapeDatabase(docs[i].Database); err != nil {
@@ -587,6 +605,21 @@ func validateSearchRequest(req SearchRequest) error {
 			return errors.New("massengine: min_score must be a finite number")
 		}
 	}
+	if req.K < 1 || req.K > 1000 {
+		return errors.New("massengine: k must be between 1 and 1000")
+	}
+	if req.Offset < 0 || req.Offset > 10000 {
+		return errors.New("massengine: offset must be between 0 and 10000")
+	}
+	if req.NProbe < 0 || req.RerankPool < 0 {
+		return errors.New("massengine: nprobe and rerank_pool must be non-negative")
+	}
+	if req.MinDocID != nil && *req.MinDocID > maxDocID {
+		return fmt.Errorf("massengine: min_doc_id must be <= %d", maxDocID)
+	}
+	if req.MaxDocID != nil && *req.MaxDocID > maxDocID {
+		return fmt.Errorf("massengine: max_doc_id must be <= %d", maxDocID)
+	}
 	if req.Effort != 0 && (req.Effort < 1 || req.Effort > 100) {
 		return errors.New("massengine: effort must be between 1 and 100")
 	}
@@ -622,15 +655,31 @@ func (c *Client) Search(ctx context.Context, req SearchRequest) (*SearchResponse
 // BatchSearch executes multiple dense vector queries in a single round-trip,
 // with an optional batch-level default database name.
 func (c *Client) BatchSearch(ctx context.Context, queries []SearchRequest, database ...string) (*BatchSearchResponse, error) {
-	if c.initErr != nil {
-		return nil, c.initErr
-	}
 	db, err := resolveOptionalDatabase(database)
 	if err != nil {
 		return nil, err
 	}
-	if len(queries) == 0 {
-		return nil, errors.New("massengine: batch search queries must be non-empty")
+	return c.BatchSearchTenant(ctx, "", db, queries)
+}
+
+// BatchSearchTenant executes multiple queries in a single round-trip with
+// optional batch-level default tenant and database names.
+func (c *Client) BatchSearchTenant(ctx context.Context, tenant, database string, queries []SearchRequest) (*BatchSearchResponse, error) {
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
+	if tenant != "" {
+		if _, err := escapeTenant(tenant); err != nil {
+			return nil, err
+		}
+	}
+	if database != "" {
+		if _, err := escapeDatabase(database); err != nil {
+			return nil, err
+		}
+	}
+	if len(queries) == 0 || len(queries) > maxBatchSearchSize {
+		return nil, fmt.Errorf("massengine: batch search queries length must be between 1 and %d", maxBatchSearchSize)
 	}
 	for i := range queries {
 		if err := validateSearchRequest(queries[i]); err != nil {
@@ -638,8 +687,11 @@ func (c *Client) BatchSearch(ctx context.Context, queries []SearchRequest, datab
 		}
 	}
 	body := map[string]any{"queries": queries}
-	if db != "" {
-		body["database"] = db
+	if tenant != "" {
+		body["tenant"] = tenant
+	}
+	if database != "" {
+		body["database"] = database
 	}
 	var out BatchSearchResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/search/batch", body, &out); err != nil {
@@ -879,8 +931,20 @@ func (c *Client) ListDatabases(ctx context.Context, tenant string) ([]DatabaseIn
 // CreateDatabase creates or updates a named database under tenant (or under the
 // bound mk_... key's tenant when tenant is empty).
 func (c *Client) CreateDatabase(ctx context.Context, tenant string, cfg DatabaseConfig) (*DatabaseInfo, error) {
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
 	if _, err := escapeDatabase(cfg.Database); err != nil {
 		return nil, err
+	}
+	if cfg.TTLDays < 0 || cfg.TTLDays > 65535 {
+		return nil, errors.New("massengine: ttl_days must be between 0 and 65535")
+	}
+	if cfg.TimeBucketDays < 0 || cfg.TimeBucketDays > 3650 {
+		return nil, errors.New("massengine: time_bucket_days must be between 0 and 3650")
+	}
+	if cfg.NumShards < 0 || cfg.RF < 0 {
+		return nil, errors.New("massengine: num_shards and rf must be non-negative")
 	}
 	path := "/v1/databases"
 	if tenant != "" {
@@ -1001,6 +1065,12 @@ func (c *Client) CreateTenantKey(ctx context.Context, tenant, key string) (strin
 	if err != nil {
 		return "", err
 	}
+	if key != "" {
+		trimmedKey, err := validateAPIKey(key)
+		if err != nil || trimmedKey != key {
+			return "", errors.New("massengine: custom API key must contain printable ASCII characters without leading or trailing whitespace")
+		}
+	}
 	path := fmt.Sprintf("/v1/tenants/%s/keys", escTenant)
 	body := map[string]string{"key": key}
 	var out struct {
@@ -1017,6 +1087,10 @@ func (c *Client) RevokeTenantKey(ctx context.Context, tenant, key string) error 
 	escTenant, err := escapeTenant(tenant)
 	if err != nil {
 		return err
+	}
+	trimmedKey, err := validateAPIKey(key)
+	if err != nil || trimmedKey == "" || trimmedKey != key {
+		return errors.New("massengine: valid non-empty API key is required for revocation")
 	}
 	path := fmt.Sprintf("/v1/tenants/%s/keys", escTenant)
 	body := map[string]string{"key": key}
@@ -1098,6 +1172,9 @@ func (c *Client) BatchGetDocs(ctx context.Context, tenant string, ids []string, 
 			return nil, err
 		}
 		path = fmt.Sprintf("/v1/tenants/%s/docs/batch-get", escTenant)
+	}
+	if len(ids) == 0 || len(ids) > maxBatchGetSize {
+		return nil, fmt.Errorf("massengine: batch get ids length must be between 1 and %d", maxBatchGetSize)
 	}
 	for i, id := range ids {
 		if err := validateDocID(id); err != nil {
