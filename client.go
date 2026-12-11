@@ -92,6 +92,12 @@ func NewClient(opts Options) (*Client, error) {
 		var transport http.RoundTripper
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := dt.Clone()
+			if cloned.MaxIdleConns < 256 {
+				cloned.MaxIdleConns = 256
+			}
+			if cloned.MaxIdleConnsPerHost < 128 {
+				cloned.MaxIdleConnsPerHost = 128
+			}
 			if cloned.TLSClientConfig == nil {
 				cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 			} else if cloned.TLSClientConfig.MinVersion < tls.VersionTLS12 {
@@ -821,7 +827,7 @@ func (c *Client) ImportTenantWithOptions(ctx context.Context, tenant string, doc
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return 0, decodeAPIError(resp)
 	}
-	raw, err := readBounded(resp.Body, c.maxResponseBytes)
+	raw, err := readBoundedHint(resp.Body, c.maxResponseBytes, resp.ContentLength)
 	if err != nil {
 		return 0, err
 	}
@@ -1014,7 +1020,7 @@ func (c *Client) GetDatabase(ctx context.Context, tenant, database string) (*Dat
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, decodeAPIError(resp)
 	}
-	raw, err := readBounded(resp.Body, c.maxResponseBytes)
+	raw, err := readBoundedHint(resp.Body, c.maxResponseBytes, resp.ContentLength)
 	if err != nil {
 		return nil, err
 	}
@@ -1298,7 +1304,7 @@ func (c *Client) Ready(ctx context.Context) (*ReadyStatus, error) {
 	}
 	defer drainAndClose(resp.Body)
 	if (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusServiceUnavailable {
-		raw, err := readBounded(resp.Body, c.maxResponseBytes)
+		raw, err := readBoundedHint(resp.Body, c.maxResponseBytes, resp.ContentLength)
 		if err != nil {
 			return nil, err
 		}
@@ -1360,7 +1366,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return decodeAPIError(resp)
 	}
-	raw, err := readBounded(resp.Body, c.maxResponseBytes)
+	raw, err := readBoundedHint(resp.Body, c.maxResponseBytes, resp.ContentLength)
 	if err != nil {
 		return err
 	}
@@ -1382,6 +1388,32 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	return readBoundedHint(r, maxBytes, -1)
+}
+
+func readBoundedHint(r io.Reader, maxBytes, contentLen int64) ([]byte, error) {
+	if contentLen > maxBytes {
+		return nil, fmt.Errorf("massengine: response body exceeds maximum size (%d bytes)", maxBytes)
+	}
+	if contentLen > 0 {
+		const maxPrealloc = 4 << 20
+		allocCap := contentLen + 1
+		if allocCap > maxPrealloc {
+			allocCap = maxPrealloc
+		}
+		if allocCap > maxBytes+1 {
+			allocCap = maxBytes + 1
+		}
+		var buf bytes.Buffer
+		buf.Grow(int(allocCap))
+		if _, err := buf.ReadFrom(io.LimitReader(r, maxBytes+1)); err != nil {
+			return nil, err
+		}
+		if int64(buf.Len()) > maxBytes {
+			return nil, fmt.Errorf("massengine: response body exceeds maximum size (%d bytes)", maxBytes)
+		}
+		return buf.Bytes(), nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, err
