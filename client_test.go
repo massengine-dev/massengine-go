@@ -1,6 +1,7 @@
 package massengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1153,5 +1154,54 @@ func TestAPIParityV121(t *testing.T) {
 	}
 	if _, err := cli.BatchSearchTenant(ctx, "acme", "events", []SearchRequest{{Vector: []float32{1, 0}, K: 5}}); err != nil {
 		t.Fatalf("BatchSearchTenant: %v", err)
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) {
+	return 0, errors.New("unexpected read")
+}
+
+func TestDefaultTransportIdlePoolAndBoundedReadHint(t *testing.T) {
+	cli := New(Options{})
+	tr, ok := cli.hc.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected cloned *http.Transport, got %T", cli.hc.Transport)
+	}
+	if tr.MaxIdleConns < 256 {
+		t.Fatalf("expected MaxIdleConns >= 256, got %d", tr.MaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost < 128 {
+		t.Fatalf("expected MaxIdleConnsPerHost >= 128, got %d", tr.MaxIdleConnsPerHost)
+	}
+
+	// Known-length 512 KiB body
+	payload := bytes.Repeat([]byte("a"), 512<<10)
+	got, err := readBoundedHint(bytes.NewReader(payload), 1<<20, int64(len(payload)))
+	if err != nil {
+		t.Fatalf("known-length read failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("known-length payload mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+
+	// Unknown-length chunked body
+	gotChunked, err := readBoundedHint(bytes.NewReader(payload[:4096]), 1<<20, -1)
+	if err != nil {
+		t.Fatalf("chunked read failed: %v", err)
+	}
+	if !bytes.Equal(gotChunked, payload[:4096]) {
+		t.Fatalf("chunked payload mismatch")
+	}
+
+	// Upfront rejection when contentLen > maxBytes without touching reader
+	if _, err := readBoundedHint(failingReader{}, 1024, 2048); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected upfront size limit error, got %v", err)
+	}
+
+	// Understated Content-Length still enforces maxBytes
+	if _, err := readBoundedHint(bytes.NewReader(bytes.Repeat([]byte("x"), 2048)), 1024, 512); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected limit error on understated Content-Length, got %v", err)
 	}
 }
