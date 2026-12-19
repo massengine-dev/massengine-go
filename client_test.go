@@ -116,8 +116,8 @@ func TestClientSDKLifecycle(t *testing.T) {
 	if err != nil || q.Plan != "pro" || q.MaxDocs != 100 || q.MaxBytes != 1073741824 {
 		t.Fatalf("SetTenantQuota: %+v, err=%v", q, err)
 	}
-	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.2.2" {
-		t.Fatalf("expected User-Agent massengine-go/1.2.2, got %q", gotUA)
+	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.3.0" {
+		t.Fatalf("expected User-Agent massengine-go/1.3.0, got %q", gotUA)
 	}
 
 	tKey, err := admin.CreateTenantKey(ctx, "acme", "")
@@ -1203,5 +1203,70 @@ func TestDefaultTransportIdlePoolAndBoundedReadHint(t *testing.T) {
 	// Understated Content-Length still enforces maxBytes
 	if _, err := readBoundedHint(bytes.NewReader(bytes.Repeat([]byte("x"), 2048)), 1024, 512); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 		t.Fatalf("expected limit error on understated Content-Length, got %v", err)
+	}
+}
+
+func TestPerRecordTTLAndHotDaysValidationV130(t *testing.T) {
+	var gotDBBody, gotIngestBody, gotPatchBody map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/databases"):
+			_ = json.NewDecoder(r.Body).Decode(&gotDBBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"database": map[string]any{
+					"tenant":   "acme/events",
+					"database": "events",
+					"ttl_days": 30,
+					"hot_days": 2,
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ingest"):
+			_ = json.NewDecoder(r.Body).Decode(&gotIngestBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ingested": 1})
+		case r.Method == http.MethodPatch:
+			_ = json.NewDecoder(r.Body).Decode(&gotPatchBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "d1", "ttl_days": 90})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	cli := New(Options{BaseURL: ts.URL, APIKey: "mk_test"})
+	ctx := context.Background()
+
+	db, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{
+		Database:       "events",
+		TTLDays:        30,
+		TimeBucketDays: 1,
+		HotDays:        2,
+		AppendOnly:     true,
+	})
+	if err != nil || db.HotDays != 2 || gotDBBody["hot_days"] != float64(2) {
+		t.Fatalf("CreateDatabase hot_days: db=%+v body=%+v err=%v", db, gotDBBody, err)
+	}
+	if _, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{Database: "events", HotDays: 70000}); err == nil {
+		t.Fatal("expected error for hot_days > 65535")
+	}
+
+	if _, err := cli.Ingest(ctx, "acme", []Doc{{ID: "d1", Vector: []float32{1, 0}, TTLDays: 365}}, "events"); err != nil {
+		t.Fatalf("Ingest with TTLDays=365: %v", err)
+	}
+	docsArr, _ := gotIngestBody["docs"].([]any)
+	if len(docsArr) != 1 || docsArr[0].(map[string]any)["ttl_days"] != float64(365) {
+		t.Fatalf("expected ttl_days=365 in ingest payload, got %+v", gotIngestBody)
+	}
+	if _, err := cli.Ingest(ctx, "acme", []Doc{{ID: "bad", Vector: []float32{1, 0}, NoTTL: true, TTLDays: 30}}, "events"); err == nil {
+		t.Fatal("expected error for conflicting NoTTL + TTLDays > 0")
+	}
+
+	ttl90 := uint16(90)
+	patched, err := cli.PatchDoc(ctx, "acme", "d1", PatchRequest{TTLDays: &ttl90}, "events")
+	if err != nil || patched.TTLDays != 90 || gotPatchBody["ttl_days"] != float64(90) {
+		t.Fatalf("PatchDoc TTLDays=90: resp=%+v body=%+v err=%v", patched, gotPatchBody, err)
+	}
+	noTTLTrue := true
+	if _, err := cli.PatchDoc(ctx, "acme", "d1", PatchRequest{NoTTL: &noTTLTrue, TTLDays: &ttl90}, "events"); err == nil {
+		t.Fatal("expected error for conflicting PatchDoc NoTTL + TTLDays > 0")
 	}
 }

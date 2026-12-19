@@ -20,7 +20,7 @@ import (
 
 const (
 	// Version is the semantic version of this SDK release.
-	Version = "1.2.2"
+	Version = "1.3.0"
 
 	defaultUserAgent        = "massengine-go/" + Version
 	defaultBaseURL          = "http://localhost:8080"
@@ -278,6 +278,7 @@ type Doc struct {
 	Date          uint16          `json:"date,omitempty"`
 	Category      uint16          `json:"category,omitempty"`
 	NoTTL         bool            `json:"no_ttl,omitempty"`
+	TTLDays       uint16          `json:"ttl_days,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
@@ -346,17 +347,20 @@ type DocResponse struct {
 	Date          uint16          `json:"date,omitempty"`
 	Category      uint16          `json:"category,omitempty"`
 	NoTTL         bool            `json:"no_ttl,omitempty"`
+	TTLDays       uint16          `json:"ttl_days,omitempty"`
 	Found         bool            `json:"found"`
 	Degraded      bool            `json:"degraded,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
-// PatchRequest specifies an in-place metadata, date, or category update without
-// re-embedding the document vector.
+// PatchRequest specifies an in-place metadata, date, category, or TTL update
+// without re-embedding the document vector.
 type PatchRequest struct {
 	Database    string          `json:"database,omitempty"`
 	Date        *uint16         `json:"date,omitempty"`
 	Category    *uint16         `json:"category,omitempty"`
+	TTLDays     *uint16         `json:"ttl_days,omitempty"`
+	NoTTL       *bool           `json:"no_ttl,omitempty"`
 	Metadata    json.RawMessage `json:"metadata,omitempty"`
 	ReplaceMeta bool            `json:"replace_metadata,omitempty"`
 }
@@ -371,6 +375,7 @@ type DatabaseConfig struct {
 	DataType       string `json:"data_type,omitempty"`
 	TTLDays        int    `json:"ttl_days,omitempty"`
 	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
+	HotDays        int    `json:"hot_days,omitempty"`
 	AppendOnly     bool   `json:"append_only,omitempty"`
 }
 
@@ -395,7 +400,10 @@ type DatabaseInfo struct {
 	IntIDs         bool   `json:"int_ids,omitempty"`
 	TTLDays        int    `json:"ttl_days,omitempty"`
 	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
+	HotDays        int    `json:"hot_days,omitempty"`
 	AppendOnly     bool   `json:"append_only,omitempty"`
+	ColdOffloaded  bool   `json:"cold_offloaded,omitempty"`
+	ColdBytes      uint64 `json:"cold_bytes,omitempty"`
 	ExplicitShards bool   `json:"explicit_shards,omitempty"`
 	DocCount       uint64 `json:"doc_count"`
 	ByteCount      uint64 `json:"byte_count,omitempty"`
@@ -414,7 +422,10 @@ type TenantSummary struct {
 	IntIDs         bool   `json:"int_ids,omitempty"`
 	TTLDays        int    `json:"ttl_days,omitempty"`
 	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
+	HotDays        int    `json:"hot_days,omitempty"`
 	AppendOnly     bool   `json:"append_only,omitempty"`
+	ColdOffloaded  bool   `json:"cold_offloaded,omitempty"`
+	ColdBytes      uint64 `json:"cold_bytes,omitempty"`
 	DocCount       uint64 `json:"doc_count"`
 	ByteCount      uint64 `json:"byte_count,omitempty"`
 }
@@ -512,6 +523,9 @@ func validateDocForIngest(d Doc) error {
 	}
 	if d.DocID != nil && *d.DocID > maxDocID {
 		return fmt.Errorf("massengine: doc_id must be <= %d", maxDocID)
+	}
+	if d.NoTTL && d.TTLDays > 0 {
+		return errors.New("massengine: cannot specify both no_ttl and ttl_days")
 	}
 	return nil
 }
@@ -743,6 +757,9 @@ func (c *Client) GetDoc(ctx context.Context, tenant, id string, database ...stri
 // PatchDoc updates an existing document's metadata, date, or category in place
 // without re-supplying its vector.
 func (c *Client) PatchDoc(ctx context.Context, tenant, id string, req PatchRequest, database ...string) (*DocResponse, error) {
+	if req.NoTTL != nil && *req.NoTTL && req.TTLDays != nil && *req.TTLDays > 0 {
+		return nil, errors.New("massengine: cannot specify both no_ttl and ttl_days")
+	}
 	db, err := resolveOptionalDatabase(database)
 	if err != nil {
 		return nil, err
@@ -948,6 +965,9 @@ func (c *Client) CreateDatabase(ctx context.Context, tenant string, cfg Database
 	}
 	if cfg.TimeBucketDays < 0 || cfg.TimeBucketDays > 3650 {
 		return nil, errors.New("massengine: time_bucket_days must be between 0 and 3650")
+	}
+	if cfg.HotDays < 0 || cfg.HotDays > 65535 {
+		return nil, errors.New("massengine: hot_days must be between 0 and 65535")
 	}
 	if cfg.NumShards < 0 || cfg.RF < 0 {
 		return nil, errors.New("massengine: num_shards and rf must be non-negative")
