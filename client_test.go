@@ -116,8 +116,8 @@ func TestClientSDKLifecycle(t *testing.T) {
 	if err != nil || q.Plan != "pro" || q.MaxDocs != 100 || q.MaxBytes != 1073741824 {
 		t.Fatalf("SetTenantQuota: %+v, err=%v", q, err)
 	}
-	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.3.0" {
-		t.Fatalf("expected User-Agent massengine-go/1.3.0, got %q", gotUA)
+	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.4.0" {
+		t.Fatalf("expected User-Agent massengine-go/1.4.0, got %q", gotUA)
 	}
 
 	tKey, err := admin.CreateTenantKey(ctx, "acme", "")
@@ -1268,5 +1268,114 @@ func TestPerRecordTTLAndHotDaysValidationV130(t *testing.T) {
 	noTTLTrue := true
 	if _, err := cli.PatchDoc(ctx, "acme", "d1", PatchRequest{NoTTL: &noTTLTrue, TTLDays: &ttl90}, "events"); err == nil {
 		t.Fatal("expected error for conflicting PatchDoc NoTTL + TTLDays > 0")
+	}
+}
+
+func TestV140PerDatabaseDimNoTTLPrecisionTextAndStreamExport(t *testing.T) {
+	var (
+		gotDBBody     map[string]any
+		gotIngestBody map[string]any
+		gotSearchBody map[string]any
+		gotPatchBody  map[string]any
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/databases"):
+			_ = json.NewDecoder(r.Body).Decode(&gotDBBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"database": map[string]any{
+					"tenant":   "acme",
+					"database": "archive",
+					"dim":      1024,
+					"metric":   "cosine",
+					"no_ttl":   true,
+					"ttl_days": 0,
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ingest"):
+			_ = json.NewDecoder(r.Body).Decode(&gotIngestBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ingested": 1})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/search":
+			_ = json.NewDecoder(r.Body).Decode(&gotSearchBody)
+			_ = json.NewEncoder(w).Encode(SearchResponse{Hits: []Hit{{ID: "p1", Score: 0.9}}})
+		case r.Method == http.MethodPatch:
+			_ = json.NewDecoder(r.Body).Decode(&gotPatchBody)
+			_ = json.NewEncoder(w).Encode(DocResponse{ID: "p1", Found: true})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/export"):
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = io.WriteString(w, "{\"id\":\"s1\",\"vector\":[1,0],\"text\":\"alpha\"}\n{\"id\":\"s2\",\"vector\":[0,1],\"no_ttl\":true}\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	// Use tiny MaxResponseBytes (48 bytes) for ExportTenantStream check to prove streaming is not capped by MaxResponseBytes
+	cli := New(Options{BaseURL: ts.URL, APIKey: "mk_test", MaxResponseBytes: 4096})
+	ctx := context.Background()
+
+	db, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{
+		Database: "archive",
+		Dim:      1024,
+		Metric:   "cosine",
+		NoTTL:    true,
+	})
+	if err != nil || db.Dim != 1024 || db.Metric != "cosine" || !db.NoTTL || gotDBBody["no_ttl"] != true {
+		t.Fatalf("CreateDatabase v1.4.0 fields: db=%+v body=%+v err=%v", db, gotDBBody, err)
+	}
+	if _, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{Database: "bad", NoTTL: true, TTLDays: 30}); err == nil {
+		t.Fatal("expected error for conflicting DatabaseConfig NoTTL + TTLDays > 0")
+	}
+	if _, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{Database: "bad", Dim: 99999}); err == nil {
+		t.Fatal("expected error for Dim > 65536")
+	}
+	if _, err := cli.CreateDatabase(ctx, "acme", DatabaseConfig{Database: "bad", Metric: "manhattan"}); err == nil {
+		t.Fatal("expected error for unsupported Metric")
+	}
+
+	if _, err := cli.Ingest(ctx, "acme", []Doc{{ID: "p1", Vector: []float32{1, 0}, Text: "searchable body"}}, "archive"); err != nil {
+		t.Fatalf("Ingest Text: %v", err)
+	}
+	docsArr, _ := gotIngestBody["docs"].([]any)
+	if len(docsArr) != 1 || docsArr[0].(map[string]any)["text"] != "searchable body" {
+		t.Fatalf("expected text in ingest payload, got %+v", gotIngestBody)
+	}
+
+	if _, err := cli.Search(ctx, SearchRequest{Database: "archive", Vector: []float32{1, 0}, K: 5, Precision: "exact"}); err != nil {
+		t.Fatalf("Search Precision=exact: %v", err)
+	}
+	if gotSearchBody["precision"] != "exact" {
+		t.Fatalf("expected precision=exact, got %+v", gotSearchBody)
+	}
+	if _, err := cli.Search(ctx, SearchRequest{Vector: []float32{1, 0}, K: 5, Precision: "invalid"}); err == nil {
+		t.Fatal("expected error for invalid precision")
+	}
+
+	txt := "updated text"
+	if _, err := cli.PatchDoc(ctx, "acme", "p1", PatchRequest{Text: &txt, ClearText: true}, "archive"); err == nil {
+		t.Fatal("expected error for conflicting PatchDoc Text + ClearText")
+	}
+	if _, err := cli.PatchDoc(ctx, "acme", "p1", PatchRequest{
+		ClearText:     true,
+		SparseIndices: []uint32{7},
+		SparseValues:  []float32{1.25},
+	}, "archive"); err != nil {
+		t.Fatalf("PatchDoc ClearText + Sparse: %v", err)
+	}
+	if val, exists := gotPatchBody["text"]; !exists || val != nil {
+		t.Fatalf("expected explicit text:null in PatchDoc payload, got %+v", gotPatchBody)
+	}
+
+	streamCli := New(Options{BaseURL: ts.URL, APIKey: "mk_test", MaxResponseBytes: 48})
+	var streamed []Doc
+	if err := streamCli.ExportTenantStream(ctx, "acme", func(d Doc) error {
+		streamed = append(streamed, d)
+		return nil
+	}, "archive"); err != nil {
+		t.Fatalf("ExportTenantStream: %v", err)
+	}
+	if len(streamed) != 2 || streamed[0].Text != "alpha" || !streamed[1].NoTTL {
+		t.Fatalf("unexpected streamed docs: %+v", streamed)
 	}
 }
