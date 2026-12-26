@@ -20,15 +20,17 @@ import (
 
 const (
 	// Version is the semantic version of this SDK release.
-	Version = "1.3.0"
+	Version = "1.4.0"
 
 	defaultUserAgent        = "massengine-go/" + Version
 	defaultBaseURL          = "http://localhost:8080"
 	defaultTimeout          = 30 * time.Second
 	defaultMaxResponseBytes = 64 << 20 // 64 MiB
+	maxStreamLineBytes      = 16 << 20 // 16 MiB
 	maxErrorResponseBytes   = 64 << 10 // 64 KiB
 	keepAliveDrainBytes     = 4096
 	maxSparseTerms          = 65536
+	maxVectorDim            = 65536
 	maxDocID                = uint64((1 << 43) - 2)
 	maxCoordAbs             = 1e15
 	maxBatchSearchSize      = 4096
@@ -275,6 +277,7 @@ type Doc struct {
 	Vector        []float32       `json:"vector"`
 	SparseIndices []uint32        `json:"sparse_indices,omitempty"`
 	SparseValues  []float32       `json:"sparse_values,omitempty"`
+	Text          string          `json:"text,omitempty"`
 	Date          uint16          `json:"date,omitempty"`
 	Category      uint16          `json:"category,omitempty"`
 	NoTTL         bool            `json:"no_ttl,omitempty"`
@@ -305,6 +308,7 @@ type SearchRequest struct {
 	Offset         int            `json:"offset,omitempty"`
 	MinScore       *float32       `json:"min_score,omitempty"`
 	Effort         int            `json:"effort,omitempty"`
+	Precision      string         `json:"precision,omitempty"`
 	RerankPool     int            `json:"rerank_pool,omitempty"`
 	NProbe         int            `json:"nprobe,omitempty"`
 	SkipMeta       bool           `json:"skip_meta,omitempty"`
@@ -344,6 +348,7 @@ type DocResponse struct {
 	Database      string          `json:"database,omitempty"`
 	SparseIndices []uint32        `json:"sparse_indices,omitempty"`
 	SparseValues  []float32       `json:"sparse_values,omitempty"`
+	Text          string          `json:"text,omitempty"`
 	Date          uint16          `json:"date,omitempty"`
 	Category      uint16          `json:"category,omitempty"`
 	NoTTL         bool            `json:"no_ttl,omitempty"`
@@ -353,16 +358,20 @@ type DocResponse struct {
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
-// PatchRequest specifies an in-place metadata, date, category, or TTL update
-// without re-embedding the document vector.
+// PatchRequest specifies an in-place metadata, text, sparse-vector, date,
+// category, or TTL update without re-embedding the document vector.
 type PatchRequest struct {
-	Database    string          `json:"database,omitempty"`
-	Date        *uint16         `json:"date,omitempty"`
-	Category    *uint16         `json:"category,omitempty"`
-	TTLDays     *uint16         `json:"ttl_days,omitempty"`
-	NoTTL       *bool           `json:"no_ttl,omitempty"`
-	Metadata    json.RawMessage `json:"metadata,omitempty"`
-	ReplaceMeta bool            `json:"replace_metadata,omitempty"`
+	Database      string          `json:"database,omitempty"`
+	Date          *uint16         `json:"date,omitempty"`
+	Category      *uint16         `json:"category,omitempty"`
+	TTLDays       *uint16         `json:"ttl_days,omitempty"`
+	NoTTL         *bool           `json:"no_ttl,omitempty"`
+	Text          *string         `json:"text,omitempty"`
+	ClearText     bool            `json:"-"`
+	SparseIndices []uint32        `json:"sparse_indices,omitempty"`
+	SparseValues  []float32       `json:"sparse_values,omitempty"`
+	Metadata      json.RawMessage `json:"metadata,omitempty"`
+	ReplaceMeta   bool            `json:"replace_metadata,omitempty"`
 }
 
 // DatabaseConfig specifies configuration options when creating or updating a
@@ -371,8 +380,11 @@ type DatabaseConfig struct {
 	Database       string `json:"database"`
 	NumShards      int    `json:"num_shards,omitempty"`
 	RF             int    `json:"rf,omitempty"`
+	Dim            int    `json:"dim,omitempty"`
+	Metric         string `json:"metric,omitempty"`
 	Mode           string `json:"mode,omitempty"`
 	DataType       string `json:"data_type,omitempty"`
+	NoTTL          bool   `json:"no_ttl,omitempty"`
 	TTLDays        int    `json:"ttl_days,omitempty"`
 	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
 	HotDays        int    `json:"hot_days,omitempty"`
@@ -396,8 +408,11 @@ type DatabaseInfo struct {
 	PinnedShard    int    `json:"pinned_shard"`
 	NumShards      int    `json:"num_shards,omitempty"`
 	RF             int    `json:"rf,omitempty"`
+	Dim            int    `json:"dim,omitempty"`
+	Metric         string `json:"metric,omitempty"`
 	DataType       string `json:"data_type,omitempty"`
 	IntIDs         bool   `json:"int_ids,omitempty"`
+	NoTTL          bool   `json:"no_ttl,omitempty"`
 	TTLDays        int    `json:"ttl_days,omitempty"`
 	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
 	HotDays        int    `json:"hot_days,omitempty"`
@@ -418,8 +433,11 @@ type TenantSummary struct {
 	PinnedShard    int    `json:"pinned_shard,omitempty"`
 	NumShards      int    `json:"num_shards,omitempty"`
 	RF             int    `json:"rf,omitempty"`
+	Dim            int    `json:"dim,omitempty"`
+	Metric         string `json:"metric,omitempty"`
 	DataType       string `json:"data_type,omitempty"`
 	IntIDs         bool   `json:"int_ids,omitempty"`
+	NoTTL          bool   `json:"no_ttl,omitempty"`
 	TTLDays        int    `json:"ttl_days,omitempty"`
 	TimeBucketDays int    `json:"time_bucket_days,omitempty"`
 	HotDays        int    `json:"hot_days,omitempty"`
@@ -643,6 +661,13 @@ func validateSearchRequest(req SearchRequest) error {
 	if req.Effort != 0 && (req.Effort < 1 || req.Effort > 100) {
 		return errors.New("massengine: effort must be between 1 and 100")
 	}
+	if req.Precision != "" {
+		switch req.Precision {
+		case "turbo", "balanced", "high", "exact":
+		default:
+			return errors.New("massengine: precision must be one of turbo, balanced, high, or exact")
+		}
+	}
 	if req.Tenant != "" {
 		if _, err := escapeTenant(req.Tenant); err != nil {
 			return err
@@ -754,11 +779,17 @@ func (c *Client) GetDoc(ctx context.Context, tenant, id string, database ...stri
 	return &out, nil
 }
 
-// PatchDoc updates an existing document's metadata, date, or category in place
-// without re-supplying its vector.
+// PatchDoc updates an existing document's metadata, text, sparse vector, date,
+// category, or TTL in place without re-supplying its dense vector.
 func (c *Client) PatchDoc(ctx context.Context, tenant, id string, req PatchRequest, database ...string) (*DocResponse, error) {
 	if req.NoTTL != nil && *req.NoTTL && req.TTLDays != nil && *req.TTLDays > 0 {
 		return nil, errors.New("massengine: cannot specify both no_ttl and ttl_days")
+	}
+	if req.ClearText && req.Text != nil {
+		return nil, errors.New("massengine: cannot specify both text and clear_text")
+	}
+	if err := validateSparseVector(req.SparseIndices, req.SparseValues); err != nil {
+		return nil, err
 	}
 	db, err := resolveOptionalDatabase(database)
 	if err != nil {
@@ -776,8 +807,21 @@ func (c *Client) PatchDoc(ctx context.Context, tenant, id string, req PatchReque
 	if err != nil {
 		return nil, err
 	}
+	var payload any = req
+	if req.ClearText {
+		bodyMap := make(map[string]any)
+		raw, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &bodyMap); err != nil {
+			return nil, err
+		}
+		bodyMap["text"] = nil
+		payload = bodyMap
+	}
 	var out DocResponse
-	if err := c.doJSON(ctx, http.MethodPatch, path, req, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPatch, path, payload, &out); err != nil {
 		return nil, err
 	}
 	out.Found = true
@@ -857,9 +901,66 @@ func (c *Client) ImportTenantWithOptions(ctx context.Context, tenant string, doc
 	return out.Imported, nil
 }
 
+// ExportTenantStream streams all live documents belonging to tenant (or the
+// bound mk_... key's tenant when tenant is empty) line-by-line in constant
+// memory via NDJSON, invoking fn for each decoded document.
+func (c *Client) ExportTenantStream(ctx context.Context, tenant string, fn func(Doc) error, database ...string) error {
+	if c.initErr != nil {
+		return c.initErr
+	}
+	if fn == nil {
+		return errors.New("massengine: stream callback fn is required")
+	}
+	db, err := resolveOptionalDatabase(database)
+	if err != nil {
+		return err
+	}
+	basePath := "/v1/export"
+	if tenant != "" {
+		escTenant, err := escapeTenant(tenant)
+		if err != nil {
+			return err
+		}
+		basePath = fmt.Sprintf("/v1/tenants/%s/export", escTenant)
+	}
+	path, err := appendDatabaseQuery(basePath, db)
+	if err != nil {
+		return err
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, path, nil, "")
+	if err != nil {
+		return err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return decodeAPIError(resp)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), maxStreamLineBytes)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var d Doc
+		if err := json.Unmarshal([]byte(line), &d); err != nil {
+			return err
+		}
+		if err := fn(d); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
 // ExportTenant streams all live documents belonging to tenant (or the bound
 // mk_... key's tenant when tenant is empty) via NDJSON, optionally filtered to
-// a single database.
+// a single database. For multi-million-document exports exceeding MaxResponseBytes,
+// prefer ExportTenantStream.
 func (c *Client) ExportTenant(ctx context.Context, tenant string, database ...string) ([]Doc, error) {
 	if c.initErr != nil {
 		return nil, c.initErr
@@ -962,6 +1063,19 @@ func (c *Client) CreateDatabase(ctx context.Context, tenant string, cfg Database
 	}
 	if cfg.TTLDays < 0 || cfg.TTLDays > 65535 {
 		return nil, errors.New("massengine: ttl_days must be between 0 and 65535")
+	}
+	if cfg.NoTTL && cfg.TTLDays > 0 {
+		return nil, errors.New("massengine: cannot specify both no_ttl and ttl_days")
+	}
+	if cfg.Dim < 0 || cfg.Dim > maxVectorDim {
+		return nil, fmt.Errorf("massengine: dim must be between 0 and %d", maxVectorDim)
+	}
+	if cfg.Metric != "" {
+		switch strings.ToLower(strings.TrimSpace(cfg.Metric)) {
+		case "cosine", "dot", "inner_product", "ip", "l2", "euclidean":
+		default:
+			return nil, errors.New("massengine: metric must be cosine, dot, or l2")
+		}
 	}
 	if cfg.TimeBucketDays < 0 || cfg.TimeBucketDays > 3650 {
 		return nil, errors.New("massengine: time_bucket_days must be between 0 and 3650")

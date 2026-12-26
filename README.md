@@ -73,11 +73,20 @@ Create isolated databases within a tenant and scope reads/writes to a specific d
 
 ```go
 _, _ = cli.CreateDatabase(ctx, "", massengine.DatabaseConfig{
-	Database:       "analytics",
-	DataType:       "int8",
-	TTLDays:        30,
-	TimeBucketDays: 1,
-	AppendOnly:     true,
+	Database:  "analytics",
+	Dim:       1024,
+	Metric:    "cosine",
+	NumShards: 4,
+	RF:        2,
+	TTLDays:   30,
+	HotDays:   7,
+})
+
+// Permanent archival database (never expires regardless of cluster default TTL):
+_, _ = cli.CreateDatabase(ctx, "", massengine.DatabaseConfig{
+	Database: "archive",
+	Dim:      1024,
+	NoTTL:    true,
 })
 
 _, _ = cli.IngestDatabase(ctx, "", "analytics", []massengine.Doc{
