@@ -116,8 +116,8 @@ func TestClientSDKLifecycle(t *testing.T) {
 	if err != nil || q.Plan != "pro" || q.MaxDocs != 100 || q.MaxBytes != 1073741824 {
 		t.Fatalf("SetTenantQuota: %+v, err=%v", q, err)
 	}
-	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/1.4.0" {
-		t.Fatalf("expected User-Agent massengine-go/1.4.0, got %q", gotUA)
+	if gotUA, _ := seenUserAgent.Load().(string); gotUA != "massengine-go/2.0.0" {
+		t.Fatalf("expected User-Agent massengine-go/2.0.0, got %q", gotUA)
 	}
 
 	tKey, err := admin.CreateTenantKey(ctx, "acme", "")

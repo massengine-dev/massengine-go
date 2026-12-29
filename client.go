@@ -20,7 +20,7 @@ import (
 
 const (
 	// Version is the semantic version of this SDK release.
-	Version = "1.4.0"
+	Version = "2.0.0"
 
 	defaultUserAgent        = "massengine-go/" + Version
 	defaultBaseURL          = "http://localhost:8080"
