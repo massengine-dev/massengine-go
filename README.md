@@ -5,7 +5,7 @@ Official zero-dependency Go client for [MassEngine](https://massengine.com) — 
 ## Installation
 
 ```bash
-go get github.com/massengine-dev/massengine-go@latest
+go get github.com/massengine-dev/massengine-go/v2@latest
 ```
 
 ## Quickstart
@@ -18,7 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	massengine "github.com/massengine-dev/massengine-go"
+	massengine "github.com/massengine-dev/massengine-go/v2"
 )
 
 func main() {
